@@ -7,14 +7,17 @@ from pydantic import BaseModel
 from sqlalchemy import create_engine, Column, Integer, String, Float, ForeignKey, DateTime, Text
 from sqlalchemy.orm import sessionmaker, declarative_base, relationship, Session
 
-from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI()
+app = FastAPI(title="Tiffin API")
+
+frontend_url = os.getenv("FRONTEND_URL", "https://tiffin-kappa.vercel.app")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        "https://tiffin-kappa.vercel.app"
+        frontend_url,
+        "https://tiffin-kappa.vercel.app",
+        "http://localhost:5173",
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -94,10 +97,6 @@ class OrderItem(Base):
     qty = Column(Integer)
 
 Base.metadata.create_all(engine)
-
-app = FastAPI(title="Tiffin API")
-origins = [o for o in [os.getenv("FRONTEND_URL"), "http://localhost:5173"] if o]
-app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["*"], allow_headers=["*"])
 
 
 def get_db():
