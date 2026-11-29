@@ -9,6 +9,8 @@ from sqlalchemy.orm import sessionmaker, declarative_base, relationship, Session
 
 from fastapi.middleware.cors import CORSMiddleware
 
+app = FastAPI()
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -18,6 +20,12 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.get("/")
+def home():
+    return {
+        "message": "Tiffin Management System Backend is Running"
+    }
 
 DB_URL = os.getenv("DATABASE_URL") or "sqlite:///./tiffin.db"
 if DB_URL.startswith("postgres://"):
