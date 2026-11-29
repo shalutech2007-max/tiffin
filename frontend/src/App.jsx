@@ -110,16 +110,17 @@ function Provider() {
 function CartPage() {
   const { cart, change, clear, total } = useCart();
   const [address, setAddress] = useState("");
+  const [phone, setPhone] = useState("");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   const nav = useNavigate();
-  useEffect(() => { if (auth.token) api("/me").then((u) => setAddress(u.address || "")).catch(() => {}); }, []);
+  useEffect(() => { if (auth.token) api("/me").then((u) => { setAddress(u.address || ""); setPhone(u.phone || ""); }).catch(() => {}); }, []);
   if (!cart.lines.length) return <main><h2>Your cart is empty</h2><Link to="/">Find a tiffin kitchen</Link></main>;
   const place = async () => {
     if (!auth.token) return nav("/login?next=/cart");
     setBusy(true); setErr("");
     try {
-      await api("/orders", { method: "POST", body: { address, items: cart.lines.map((l) => ({ item_id: l.id, qty: l.qty })) } });
+      await api("/orders", { method: "POST", body: { address, phone, items: cart.lines.map((l) => ({ item_id: l.id, qty: l.qty })) } });
       clear(); nav("/orders");
     } catch (e) { setErr(e.message); } finally { setBusy(false); }
   };
@@ -134,42 +135,48 @@ function CartPage() {
           <b>{rupee(l.price * l.qty)}</b>
         </div>
       ))}
+      <label>Mobile number (the kitchen may call you)<input inputMode="numeric" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="10-digit number" /></label>
       <label>Delivery address<textarea rows="3" value={address} onChange={(e) => setAddress(e.target.value)} placeholder="Room / flat no, street, landmark" /></label>
       <p className="total">Total {rupee(total)} · pay cash on delivery</p>
       {err && <p className="err">{err}</p>}
-      <button disabled={busy || !address.trim()} onClick={place}>{auth.token ? "Place order" : "Log in to place order"}</button>
+      <button disabled={busy || (!!auth.token && (!address.trim() || phone.replace(/\D/g, "").length < 10))} onClick={place}>{auth.token ? "Place order" : "Log in to place order"}</button>
     </main>
   );
 }
 
 function Login() {
-  const [phone, setPhone] = useState("");
+  const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
   const [sent, setSent] = useState(false);
   const [hint, setHint] = useState("");
   const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
   const nav = useNavigate();
   const next = new URLSearchParams(location.search).get("next") || "/";
   const send = async () => {
-    setErr("");
-    try { const r = await api("/auth/send-otp", { method: "POST", body: { phone } }); setSent(true); setHint(r.dev_otp || ""); }
-    catch (e) { setErr(e.message); }
+    setErr(""); setBusy(true);
+    try { const r = await api("/auth/send-otp", { method: "POST", body: { email } }); setSent(true); setHint(r.dev_otp || ""); }
+    catch (e) { setErr(e.message); } finally { setBusy(false); }
   };
   const verify = async () => {
-    setErr("");
-    try { const r = await api("/auth/verify-otp", { method: "POST", body: { phone, code } }); auth.set(r.token); nav(next); }
-    catch (e) { setErr(e.message); }
+    setErr(""); setBusy(true);
+    try { const r = await api("/auth/verify-otp", { method: "POST", body: { email, code } }); auth.set(r.token); nav(next); }
+    catch (e) { setErr(e.message); } finally { setBusy(false); }
   };
   return (
     <main className="narrow">
-      <h2>Log in with your phone</h2>
-      <label>Mobile number<input inputMode="numeric" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="10-digit number" disabled={sent} /></label>
-      {!sent ? <button onClick={send}>Send OTP</button> : (
+      <h2>Log in with your email</h2>
+      <label>Email<input type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" disabled={sent} /></label>
+      {!sent ? <button disabled={busy || !email} onClick={send}>Send code</button> : (
         <>
-          {hint && <p className="hint">Test mode: your OTP is {hint}</p>}
-          <label>OTP<input inputMode="numeric" value={code} onChange={(e) => setCode(e.target.value)} placeholder="6-digit code" /></label>
-          <button onClick={verify}>Verify and continue</button>
-          <button className="ghost" onClick={() => { setSent(false); setCode(""); }}>Change number</button>
+          <p className="muted">We sent a 6-digit code to {email}. Check your spam folder if you can't see it.</p>
+          {hint && <p className="hint">Test mode: your code is {hint}</p>}
+          <label>Code<input inputMode="numeric" autoComplete="one-time-code" value={code} onChange={(e) => setCode(e.target.value)} placeholder="6-digit code" /></label>
+          <button disabled={busy || code.length < 6} onClick={verify}>Verify and continue</button>
+          <div className="row2">
+            <button className="ghost" disabled={busy} onClick={send}>Resend code</button>
+            <button className="ghost" onClick={() => { setSent(false); setCode(""); setErr(""); }}>Change email</button>
+          </div>
         </>
       )}
       {err && <p className="err">{err}</p>}
@@ -239,7 +246,7 @@ function Kitchen() {
         <div className="card flat" key={o.id}>
           <div className="row"><h4>Order #{o.id} · {rupee(o.total)}</h4><span className={"status " + o.status}>{o.status}</span></div>
           {o.items.map((i, k) => <p key={k}>{i.qty} × {i.name} ({i.meal_type})</p>)}
-          <p className="muted">{o.address}</p>
+          <p className="muted">{o.phone} · {o.address}</p>
           <div className="row2">
             {o.status === "placed" && <button onClick={() => run(() => api(`/orders/${o.id}/status`, { method: "PUT", body: { status: "accepted" } }))}>Accept</button>}
             {o.status === "accepted" && <button onClick={() => run(() => api(`/orders/${o.id}/status`, { method: "PUT", body: { status: "delivered" } }))}>Mark delivered</button>}

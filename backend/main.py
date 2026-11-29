@@ -1,4 +1,4 @@
-import os, re, random, time, datetime as dt
+import os, re, time, hmac, secrets, hashlib, datetime as dt
 from typing import Optional, List
 import jwt, requests
 from fastapi import FastAPI, Depends, HTTPException, Header
@@ -6,29 +6,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy import create_engine, Column, Integer, String, Float, ForeignKey, DateTime, Text
 from sqlalchemy.orm import sessionmaker, declarative_base, relationship, Session
-
-
-app = FastAPI(title="Tiffin API")
-
-frontend_url = os.getenv("FRONTEND_URL", "https://tiffin-kappa.vercel.app")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        frontend_url,
-        "https://tiffin-kappa.vercel.app",
-        "http://localhost:5173",
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-@app.get("/")
-def home():
-    return {
-        "message": "Tiffin Management System Backend is Running"
-    }
 
 DB_URL = os.getenv("DATABASE_URL") or "sqlite:///./tiffin.db"
 if DB_URL.startswith("postgres://"):
@@ -44,15 +21,17 @@ DEV_OTP = os.getenv("DEV_OTP", "1") == "1"
 class User(Base):
     __tablename__ = "users"
     id = Column(Integer, primary_key=True)
-    phone = Column(String, unique=True, index=True)
+    email = Column(String, unique=True, index=True)
     name = Column(String, default="")
+    phone = Column(String, default="")
     address = Column(Text, default="")
 
 class Otp(Base):
     __tablename__ = "otps"
     id = Column(Integer, primary_key=True)
-    phone = Column(String, index=True)
-    code = Column(String)
+    email = Column(String, index=True)
+    code_hash = Column(String)
+    attempts = Column(Integer, default=0)
     expires = Column(Float)
     created = Column(Float)
 
@@ -82,6 +61,7 @@ class Order(Base):
     provider_id = Column(Integer, ForeignKey("providers.id"))
     total = Column(Float)
     address = Column(Text)
+    phone = Column(String, default="")
     status = Column(String, default="placed")  # placed > accepted > delivered / cancelled
     created = Column(DateTime, default=dt.datetime.utcnow)
     items = relationship("OrderItem", cascade="all,delete-orphan")
@@ -97,6 +77,28 @@ class OrderItem(Base):
     qty = Column(Integer)
 
 Base.metadata.create_all(engine)
+
+app = FastAPI(title="Tiffin API")
+
+frontend_url = os.getenv("FRONTEND_URL", "https://tiffin-kappa.vercel.app").strip().rstrip("/")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        frontend_url,
+        "https://tiffin-kappa.vercel.app",
+        "http://localhost:5173",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+@app.get("/")
+def home():
+    return {
+        "message": "Tiffin Management System Backend is Running"
+    }
 
 
 def get_db():
@@ -118,60 +120,88 @@ def current_user(authorization: Optional[str] = Header(None), db: Session = Depe
         raise HTTPException(401, "Please log in")
     return user
 
-def norm_phone(p: str) -> str:
-    d = re.sub(r"\D", "", p or "")
-    if len(d) == 10: return "+91" + d
-    if len(d) == 12 and d.startswith("91"): return "+" + d
-    raise HTTPException(400, "Enter a valid 10-digit mobile number")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+BREVO_KEY = os.getenv("BREVO_API_KEY")
+MAIL_FROM = os.getenv("MAIL_FROM")  # the sender email you verified in Brevo
+LIVE_MAIL = bool(BREVO_KEY and MAIL_FROM)
 
-def send_sms(phone: str, text: str):
-    sid, tok, frm = os.getenv("TWILIO_SID"), os.getenv("TWILIO_TOKEN"), os.getenv("TWILIO_FROM")
-    if not (sid and tok and frm):
-        print(f"[DEV] SMS to {phone}: {text}")
-        return
-    requests.post(f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json",
-                  data={"To": phone, "From": frm, "Body": text}, auth=(sid, tok), timeout=10)
+def norm_email(e: str) -> str:
+    e = (e or "").strip().lower()
+    if len(e) > 254 or not EMAIL_RE.match(e):
+        raise HTTPException(400, "Enter a valid email address")
+    return e
+
+def hash_code(email: str, code: str) -> str:
+    return hashlib.sha256(f"{SECRET}:{email}:{code}".encode()).hexdigest()
+
+def send_email_otp(email: str, code: str):
+    html = (f"<p>Your Tiffin login code is:</p>"
+            f"<p style='font-size:30px;font-weight:bold;letter-spacing:5px'>{code}</p>"
+            f"<p>It expires in 10 minutes. If you did not ask for it, ignore this email.</p>")
+    try:
+        r = requests.post("https://api.brevo.com/v3/smtp/email", timeout=10,
+                          headers={"api-key": BREVO_KEY, "accept": "application/json"},
+                          json={"sender": {"name": "Tiffin", "email": MAIL_FROM}, "to": [{"email": email}],
+                                "subject": f"{code} is your Tiffin login code", "htmlContent": html})
+    except requests.RequestException as e:
+        print("Brevo error:", e)
+        raise HTTPException(502, "Could not send the email. Please try again in a minute.")
+    if r.status_code not in (200, 201):
+        print("Brevo failed:", r.status_code, r.text)
+        raise HTTPException(502, "Could not send the email. Please try again in a minute.")
 
 
-# ---------- auth ----------
-class PhoneIn(BaseModel):
-    phone: str
+# ---------- auth (email OTP) ----------
+class EmailIn(BaseModel):
+    email: str
 
 class VerifyIn(BaseModel):
-    phone: str
+    email: str
     code: str
 
 @app.post("/auth/send-otp")
-def send_otp(body: PhoneIn, db: Session = Depends(get_db)):
-    phone = norm_phone(body.phone)
-    last = db.query(Otp).filter(Otp.phone == phone).order_by(Otp.id.desc()).first()
-    if last and time.time() - last.created < 30:
-        raise HTTPException(429, "Wait 30 seconds before asking for a new OTP")
-    code = f"{random.randint(0, 999999):06d}"
-    db.add(Otp(phone=phone, code=code, expires=time.time() + 300, created=time.time()))
+def send_otp(body: EmailIn, db: Session = Depends(get_db)):
+    email = norm_email(body.email)
+    now = time.time()
+    db.query(Otp).filter(Otp.created < now - 86400).delete()
+    recent = db.query(Otp).filter(Otp.email == email, Otp.created > now - 3600).order_by(Otp.id.desc()).all()
+    if recent and now - recent[0].created < 30:
+        raise HTTPException(429, "Wait 30 seconds before asking for a new code")
+    if len(recent) >= 5:
+        raise HTTPException(429, "Too many requests. Try again in an hour")
+    code = f"{secrets.randbelow(1000000):06d}"
+    if LIVE_MAIL:
+        send_email_otp(email, code)
+    else:
+        print(f"[DEV] OTP for {email}: {code}")
+    db.add(Otp(email=email, code_hash=hash_code(email, code), attempts=0, expires=now + 600, created=now))
     db.commit()
-    send_sms(phone, f"Your Tiffin OTP is {code}. It expires in 5 minutes.")
-    return {"ok": True, "dev_otp": code if DEV_OTP else None}
+    return {"ok": True, "dev_otp": code if (DEV_OTP and not LIVE_MAIL) else None}
 
 @app.post("/auth/verify-otp")
 def verify_otp(body: VerifyIn, db: Session = Depends(get_db)):
-    phone = norm_phone(body.phone)
-    otp = db.query(Otp).filter(Otp.phone == phone).order_by(Otp.id.desc()).first()
-    if not otp or otp.code != body.code.strip() or otp.expires < time.time():
-        raise HTTPException(400, "Wrong or expired OTP")
-    db.query(Otp).filter(Otp.phone == phone).delete()
-    user = db.query(User).filter(User.phone == phone).first()
+    email = norm_email(body.email)
+    otp = db.query(Otp).filter(Otp.email == email).order_by(Otp.id.desc()).first()
+    if not otp or otp.expires < time.time() or otp.attempts >= 5:
+        raise HTTPException(400, "Code expired. Please ask for a new one")
+    if not hmac.compare_digest(otp.code_hash, hash_code(email, body.code.strip())):
+        otp.attempts += 1
+        db.commit()
+        raise HTTPException(400, "Wrong code")
+    otp.expires = 0  # one-time use
+    user = db.query(User).filter(User.email == email).first()
     if not user:
-        user = User(phone=phone)
+        user = User(email=email)
         db.add(user)
     db.commit()
     token = jwt.encode({"sub": str(user.id), "exp": dt.datetime.utcnow() + dt.timedelta(days=30)}, SECRET, "HS256")
     return {"token": token, "user": user_out(user)}
 
-def user_out(u): return {"id": u.id, "phone": u.phone, "name": u.name, "address": u.address}
+def user_out(u): return {"id": u.id, "email": u.email, "name": u.name, "phone": u.phone, "address": u.address}
 
 class ProfileIn(BaseModel):
     name: str = ""
+    phone: str = ""
     address: str = ""
 
 @app.get("/me")
@@ -179,7 +209,7 @@ def me(u: User = Depends(current_user)): return user_out(u)
 
 @app.put("/me")
 def update_me(body: ProfileIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
-    u.name, u.address = body.name.strip(), body.address.strip()
+    u.name, u.phone, u.address = body.name.strip(), body.phone.strip(), body.address.strip()
     db.commit()
     return user_out(u)
 
@@ -258,26 +288,31 @@ class Line(BaseModel):
 class OrderIn(BaseModel):
     items: List[Line]
     address: str
+    phone: str
 
 def order_out(o):
     return {"id": o.id, "provider": o.provider.name, "total": o.total, "status": o.status,
-            "address": o.address, "created": o.created.isoformat() + "Z",
+            "address": o.address, "phone": o.phone, "created": o.created.isoformat() + "Z",
             "items": [{"name": i.name, "meal_type": i.meal_type, "price": i.price, "qty": i.qty} for i in o.items]}
 
 @app.post("/orders")
 def place_order(body: OrderIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
     if not body.items or not body.address.strip():
         raise HTTPException(400, "Add items and a delivery address")
+    phone = re.sub(r"\D", "", body.phone)[-10:]
+    if len(phone) != 10:
+        raise HTTPException(400, "Enter a 10-digit mobile number so the kitchen can call you")
     rows = [(db.get(MenuItem, l.item_id), l.qty) for l in body.items]
     if any(i is None or q < 1 or q > 20 for i, q in rows):
         raise HTTPException(400, "Some items are no longer available")
     if len({i.provider_id for i, _ in rows}) != 1:
         raise HTTPException(400, "One order can have items from one kitchen only")
-    o = Order(user_id=u.id, provider_id=rows[0][0].provider_id, address=body.address.strip(),
+    o = Order(user_id=u.id, provider_id=rows[0][0].provider_id, address=body.address.strip(), phone=phone,
               total=sum(i.price * q for i, q in rows))  # price always taken from DB, not the browser
     o.items = [OrderItem(name=i.name, meal_type=i.meal_type, price=i.price, qty=q) for i, q in rows]
     db.add(o)
     if not u.address: u.address = o.address
+    if not u.phone: u.phone = phone
     db.commit()
     return order_out(o)
 
