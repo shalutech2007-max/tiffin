@@ -45,3 +45,15 @@ a.card:hover{border-color:var(--leaf)}
 .status{font-weight:700;text-transform:capitalize;font-size:14px}
 .status.placed{color:#a06b00}.status.accepted{color:var(--leaf)}.status.delivered{color:var(--leaf)}.status.cancelled{color:var(--chili)}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
+.logo {
+  display: flex;
+  align-items: center;
+  text-decoration: none;
+}
+
+.logo img {
+  height: 50px;
+  width: auto;
+  object-fit: contain;
+  display: block;
+}

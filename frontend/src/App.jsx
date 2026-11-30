@@ -29,7 +29,9 @@ function Header() {
   const logged = !!auth.token;
   return (
     <header className="bar">
-      <Link to="/" className="logo">Tiffin</Link>
+      <Link to="/" className="logo">
+  <img src="/tiffin-logo.png" alt="Tiffin Logo" />
+</Link>
       <nav>
         {logged && <Link to="/orders">My orders</Link>}
         {logged && <Link to="/kitchen">My kitchen</Link>}
